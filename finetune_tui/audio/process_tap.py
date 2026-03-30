@@ -129,10 +129,32 @@ AudioDeviceIOProc = ctypes.CFUNCTYPE(
     ctypes.c_void_p,                      # inClientData
 )
 
+# --- AudioUnit render callback type -------------------------------------------
+
+AudioUnitRenderCallback = ctypes.CFUNCTYPE(
+    OSStatus,
+    ctypes.c_void_p,                      # inRefCon
+    ctypes.POINTER(ctypes.c_uint32),      # ioActionFlags
+    ctypes.POINTER(AudioTimeStamp),       # inTimeStamp
+    ctypes.c_uint32,                      # inBusNumber
+    ctypes.c_uint32,                      # inNumberFrames
+    ctypes.POINTER(AudioBufferList),      # ioData
+)
+
+
+class AURenderCallbackStruct(ctypes.Structure):
+    """AudioUnit render callback structure."""
+    _fields_ = [
+        ("inProc", AudioUnitRenderCallback),
+        ("inProcRefCon", ctypes.c_void_p),
+    ]
+
 # --- AudioUnit constants ---------------------------------------------------
 
 kAudioUnitType_Output = _fourcc("auou")
 kAudioUnitSubType_HALOutput = _fourcc("ahal")
+kAudioUnitSubType_DefaultOutput = _fourcc("dOut")
+kAudioUnitSubType_SystemAudio = _fourcc("sys ")
 kAudioUnitManufacturer_Apple = _fourcc("appl")
 kAudioUnitScope_Input = 1
 kAudioUnitScope_Output = 2
@@ -140,6 +162,7 @@ kAudioUnitScope_Global = 0
 kAudioOutputUnitProperty_EnableIO = 2003
 kAudioOutputUnitProperty_CurrentDevice = 2000
 kAudioUnitProperty_StreamFormat = 8
+kAudioUnitProperty_SetRenderCallback = 23
 
 # --- Wire up ctypes function signatures ------------------------------------
 
@@ -218,12 +241,12 @@ _taps: dict[int, TapState] = {}
 _taps_lock = threading.Lock()
 
 # ---------------------------------------------------------------------------
-# Global IO proc on default output device
+# Global Default Output AudioUnit (replaces IO proc approach)
 # ---------------------------------------------------------------------------
 
-_output_io_proc_ref: Any = None      # prevent GC
-_output_io_proc_id = AudioDeviceIOProcID()
-_output_device_id: int = 0
+_output_au: ctypes.c_void_p = ctypes.c_void_p()  # Default Output AudioUnit
+_output_au_render_ref: Any = None  # prevent GC of render callback
+_output_au_started: bool = False
 
 
 def _get_buf_ptr(abl: ctypes.POINTER(AudioBufferList), idx: int) -> AudioBuffer:
@@ -233,12 +256,21 @@ def _get_buf_ptr(abl: ctypes.POINTER(AudioBufferList), idx: int) -> AudioBuffer:
     ).contents
 
 
-def _output_io_proc_callback(device, now, in_input, in_input_time, out_output, out_output_time, client_data):
-    """Called by the default output device.  Pull tap audio, mix into output."""
+_render_callback_count = 0  # Debug counter
+
+def _output_au_render_callback(in_ref_con, io_action_flags, in_time_stamp, in_bus_number, in_number_frames, io_data):
+    """AudioUnit render callback for Output unit. Pull tap audio, mix into output."""
+    global _render_callback_count
     try:
-        if not out_output:
+        _render_callback_count += 1
+        if _render_callback_count <= 5:  # Log first 5 calls
+            logger.debug(f"Render callback #{_render_callback_count}: frames={in_number_frames}")
+
+        if not io_data or in_number_frames == 0:
             return 0
 
+        # io_data is already a POINTER(AudioBufferList)
+        out_output = io_data
         out_n_bufs = out_output.contents.mNumberBuffers
         if out_n_bufs == 0:
             return 0
@@ -248,7 +280,7 @@ def _output_io_proc_callback(device, now, in_input, in_input_time, out_output, o
         out_ch = out_buf0.mNumberChannels
         if out_ch == 0:
             return 0
-        n_frames = out_buf0.mDataByteSize // (4 * out_ch)
+        n_frames = min(in_number_frames, out_buf0.mDataByteSize // (4 * out_ch))
         if n_frames == 0:
             return 0
 
@@ -257,15 +289,24 @@ def _output_io_proc_callback(device, now, in_input, in_input_time, out_output, o
             active_states = [s for s in _taps.values() if s.active and s.input_au]
 
         for state in active_states:
-            _pull_and_mix(state, out_output, out_n_bufs, n_frames, now)
+            _pull_and_mix(state, out_output, out_n_bufs, n_frames, in_time_stamp)
 
-    except Exception:
-        pass
+    except Exception as e:
+        if _render_callback_count <= 3:
+            logger.debug(f"Render callback exception: {e}")
     return 0
 
 
-def _pull_and_mix(state: TapState, out_output, out_n_bufs: int, n_frames: int, timestamp):
-    """Pull audio from one tap's input AU and mix into the output."""
+def _pull_and_mix(state: TapState, out_output_ptr, out_n_bufs: int, n_frames: int, timestamp):
+    """Pull audio from one tap's input AU and mix into the output.
+
+    Args:
+        state: TapState for this PID
+        out_output_ptr: POINTER(AudioBufferList) to the output buffer
+        out_n_bufs: Number of buffers in output
+        n_frames: Number of frames to process
+        timestamp: Current timestamp
+    """
     try:
         if n_frames > MAX_FRAMES:
             return
@@ -298,9 +339,9 @@ def _pull_and_mix(state: TapState, out_output, out_n_bufs: int, n_frames: int, t
         )
         if err != 0:
             # Log first few failures only
-            if state._meter_log_count < 3:
+            if state._meter_log_count < 5:
                 state._meter_log_count += 1
-                logger.debug("AudioUnitRender failed: %d (PID %d)", err, state.pid)
+                logger.debug("AudioUnitRender failed: %d (0x%08x) for PID %d", err, err & 0xffffffff, state.pid)
             return
 
         # Read pulled audio, apply volume, compute metering, mix into output
@@ -311,7 +352,7 @@ def _pull_and_mix(state: TapState, out_output, out_n_bufs: int, n_frames: int, t
         pull_n_bufs = abl.contents.mNumberBuffers
         for i in range(min(pull_n_bufs, out_n_bufs)):
             pull_buf = _get_buf_ptr(abl, i)
-            out_buf = _get_buf_ptr(out_output, i)
+            out_buf = _get_buf_ptr(out_output_ptr, i)
 
             pull_bytes = pull_buf.mDataByteSize
             out_bytes = out_buf.mDataByteSize
@@ -358,38 +399,81 @@ def _pull_and_mix(state: TapState, out_output, out_n_bufs: int, n_frames: int, t
         pass
 
 
-def _ensure_output_io_proc() -> bool:
-    """Install IO proc on the default output device (once)."""
-    global _output_io_proc_ref, _output_io_proc_id, _output_device_id
+def _ensure_output_audio_unit() -> bool:
+    """Create and start Default Output AudioUnit (once)."""
+    global _output_au, _output_au_render_ref, _output_au_started
 
-    if _output_io_proc_ref is not None:
+    if _output_au_started:
         return True
-    if _ca is None:
+    if _at is None:
         return False
 
-    from finetune_tui.audio.devices import get_default_output_device_id
-    dev_id = get_default_output_device_id()
-    if dev_id == 0:
-        return False
+    try:
+        # Try to find an Output AudioUnit (try multiple subtypes)
+        comp = None
+        for subtype_name, subtype_code in [
+            ("DefaultOutput", kAudioUnitSubType_DefaultOutput),
+            ("SystemAudio", kAudioUnitSubType_SystemAudio),
+            ("HALOutput", kAudioUnitSubType_HALOutput),
+        ]:
+            desc = AudioComponentDescription(
+                componentType=kAudioUnitType_Output,
+                componentSubType=subtype_code,
+                componentManufacturer=kAudioUnitManufacturer_Apple,
+            )
+            comp = _at.AudioComponentFindNext(None, ctypes.byref(desc))
+            if comp:
+                logger.info(f"Found Output AudioUnit: {subtype_name}")
+                break
 
-    cb = AudioDeviceIOProc(_output_io_proc_callback)
-    proc_id = AudioDeviceIOProcID()
-    err = _ca.AudioDeviceCreateIOProcID(dev_id, cb, None, ctypes.byref(proc_id))
-    if err != 0:
-        logger.debug("Failed to create output IO proc: %d", err)
-        return False
+        if not comp:
+            logger.debug("Could not find any Output component")
+            return False
 
-    err = _ca.AudioDeviceStart(dev_id, proc_id)
-    if err != 0:
-        logger.debug("Failed to start output IO proc: %d", err)
-        _ca.AudioDeviceDestroyIOProcID(dev_id, proc_id)
-        return False
+        # Create instance
+        au = AudioUnit_t()
+        err = _at.AudioComponentInstanceNew(comp, ctypes.byref(au))
+        if err != 0:
+            logger.debug("AudioComponentInstanceNew failed for Default Output: %d", err)
+            return False
 
-    _output_io_proc_ref = cb
-    _output_io_proc_id = proc_id
-    _output_device_id = dev_id
-    logger.info("Output IO proc started on device %d", dev_id)
-    return True
+        # Set up render callback
+        render_cb = AudioUnitRenderCallback(_output_au_render_callback)
+        cb_struct = AURenderCallbackStruct(inProc=render_cb, inProcRefCon=None)
+        err = _at.AudioUnitSetProperty(
+            au, kAudioUnitProperty_SetRenderCallback,
+            kAudioUnitScope_Global, 0,
+            ctypes.byref(cb_struct), ctypes.sizeof(AURenderCallbackStruct)
+        )
+        if err != 0:
+            logger.debug("AudioUnitSetProperty SetRenderCallback failed: %d", err)
+            _at.AudioComponentInstanceDispose(au)
+            return False
+
+        # Initialize
+        err = _at.AudioUnitInitialize(au)
+        if err != 0:
+            logger.debug("AudioUnitInitialize failed: %d", err)
+            _at.AudioComponentInstanceDispose(au)
+            return False
+
+        # Start
+        err = _at.AudioOutputUnitStart(au)
+        if err != 0:
+            logger.debug("AudioOutputUnitStart failed: %d", err)
+            _at.AudioUnitUninitialize(au)
+            _at.AudioComponentInstanceDispose(au)
+            return False
+
+        _output_au = au
+        _output_au_render_ref = render_cb
+        _output_au_started = True
+        logger.info("Default Output AudioUnit created and started")
+        return True
+
+    except Exception:
+        logger.debug("Failed to create Default Output AU", exc_info=True)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -542,10 +626,35 @@ def _pid_to_audio_object_id(pid: int) -> int | None:
     return None
 
 
+def _get_default_output_device_for_input() -> int:
+    """Get device ID to use for input AU when aggregate device isn't available."""
+    from finetune_tui.audio.devices import get_default_output_device_id
+    return get_default_output_device_id()
+
+
 def _get_output_device_uid() -> str:
-    from finetune_tui.audio.devices import get_default_output_device
-    dev = get_default_output_device()
-    return dev.uid if dev else ""
+    """Get output device UID for aggregate device.
+
+    Prefers built-in speaker for better aggregate device compatibility.
+    Falls back to default output device if no speaker found.
+    """
+    from finetune_tui.audio.devices import list_output_devices, get_default_output_device
+
+    devices = list_output_devices()
+
+    # Try built-in speaker first
+    for dev in devices:
+        if dev.uid == "BuiltInSpeakerDevice":
+            logger.info("Using BuiltInSpeakerDevice for aggregate (more compatible than virtual devices)")
+            return dev.uid
+
+    # Fallback to default
+    default_dev = get_default_output_device()
+    if default_dev:
+        logger.info(f"No built-in speaker found, using default: {default_dev.uid}")
+        return default_dev.uid
+
+    return ""
 
 
 def _get_tap_uid(tap_id: int) -> str:
@@ -637,19 +746,19 @@ def _create_tap_for_pid(pid: int) -> TapState:
             _cleanup_tap_state(state)
             return TapState(pid=pid)
 
+        # Try to create an aggregate device (for compatibility), but don't fail if it doesn't work
         state.aggregate_id = _create_aggregate_device(state.tap_id, output_uid, pid)
-        if state.aggregate_id == 0:
+        logger.info(f"Aggregate device attempt: {'succeeded (ID %d)' % state.aggregate_id if state.aggregate_id else 'failed, will try without'}")
+
+        # Ensure the global Default Output AudioUnit is running
+        if not _ensure_output_audio_unit():
+            logger.debug("Could not start Default Output AudioUnit")
             _cleanup_tap_state(state)
             return TapState(pid=pid)
 
-        # Ensure the global output IO proc is running
-        if not _ensure_output_io_proc():
-            logger.debug("Could not start output IO proc")
-            _cleanup_tap_state(state)
-            return TapState(pid=pid)
-
-        # Create input-only AudioUnit on aggregate
-        au = _create_input_au(state.aggregate_id)
+        # Create input-only AudioUnit (on aggregate if available, else on default output)
+        input_device_id = state.aggregate_id if state.aggregate_id else _get_default_output_device_for_input()
+        au = _create_input_au(input_device_id)
         if au is None:
             _cleanup_tap_state(state)
             return TapState(pid=pid)
@@ -751,20 +860,21 @@ def get_all_taps() -> dict[int, TapState]:
 
 
 def cleanup_all_taps() -> None:
-    global _output_io_proc_ref, _output_io_proc_id, _output_device_id
+    global _output_au, _output_au_render_ref, _output_au_started
 
     with _taps_lock:
         pids = list(_taps.keys())
     for pid in pids:
         remove_tap(pid)
 
-    # Stop the global output IO proc
-    if _output_io_proc_ref is not None and _ca is not None:
+    # Stop the Default Output AudioUnit
+    if _output_au_started and _at is not None:
         try:
-            _ca.AudioDeviceStop(_output_device_id, _output_io_proc_id)
-            _ca.AudioDeviceDestroyIOProcID(_output_device_id, _output_io_proc_id)
+            _at.AudioOutputUnitStop(_output_au)
+            _at.AudioUnitUninitialize(_output_au)
+            _at.AudioComponentInstanceDispose(_output_au)
         except Exception:
             pass
-        _output_io_proc_ref = None
-        _output_io_proc_id = AudioDeviceIOProcID()
-        _output_device_id = 0
+        _output_au = ctypes.c_void_p()
+        _output_au_render_ref = None
+        _output_au_started = False
