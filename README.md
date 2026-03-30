@@ -8,6 +8,8 @@ your terminal.
 - macOS 14.0 (Sonoma) or later
 - Python 3.11+
 - Poetry
+- [BlackHole 2ch](https://existential.audio/blackhole/) virtual audio driver
+- Xcode Command Line Tools (`xcode-select --install`)
 - Audio Capture permission granted for your terminal emulator
 
 ## Permissions
@@ -31,11 +33,25 @@ functional.
 ## Install & Run
 
 ```sh
+# Install BlackHole 2ch from https://existential.audio/blackhole/
+# (or: brew install blackhole-2ch)
+
 git clone <repo-url>
 cd finetune-tui
 poetry install
+
+# Build the C audio helper (required for real-time audio processing)
+cc -O2 -shared -o finetune_tui/audio/dsp_helpers.dylib \
+   finetune_tui/audio/dsp_helpers.c \
+   -framework CoreAudio -framework AudioToolbox
+
 poetry run finetune-tui
 ```
+
+**Note:** BlackHole 2ch is used as a virtual audio cable for per-app volume
+control. While the pipeline is active, BlackHole becomes the default output
+device. The original output device is restored automatically on exit. If the
+app crashes without cleanup, re-select your speakers in System Settings.
 
 ## Keybindings
 
@@ -63,6 +79,7 @@ finetune_tui/
 │   ├── devices.py       # Output device enumeration & control
 │   ├── apps.py          # Audio-producing app discovery & per-app control
 │   ├── process_tap.py   # macOS 14 AudioProcessTap abstraction
+│   ├── dsp_helpers.c    # C real-time audio: ring buffer, IO proc, render callback
 │   └── eq.py            # 10-band EQ via AVAudioEngine
 └── widgets/
     ├── header_bar.py    # Title + global device quick-switch
