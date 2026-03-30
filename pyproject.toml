@@ -1,0 +1,23 @@
+[tool.poetry]
+name = "finetune-tui"
+version = "0.1.0"
+description = "Per-app volume control, output device routing, and 10-band EQ for macOS"
+authors = []
+readme = "README.md"
+packages = [{include = "finetune_tui"}]
+
+[tool.poetry.dependencies]
+python = ">=3.11,<3.14"
+textual = ">=0.70"
+pyobjc-core = ">=9.0"
+pyobjc-framework-Cocoa = ">=9.0"
+pyobjc-framework-CoreAudio = ">=9.0"
+pyobjc-framework-AVFoundation = ">=9.0"
+rich = ">=13"
+
+[tool.poetry.scripts]
+finetune-tui = "finetune_tui.main:run"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"

@@ -1,0 +1,89 @@
+/* FineTune TUI — Dark theme */
+
+Screen {
+    background: #1a1a2e;
+}
+
+TabbedContent {
+    background: #1a1a2e;
+}
+
+TabPane {
+    background: #1a1a2e;
+    padding: 0;
+}
+
+ContentSwitcher {
+    background: #1a1a2e;
+}
+
+/* Tab styling */
+Tabs {
+    background: #0f3460;
+}
+
+Tab {
+    background: #0f3460;
+    color: #a0a0c0;
+}
+
+Tab.-active {
+    background: #16213e;
+    color: #e0e0ff;
+    text-style: bold;
+}
+
+Underline > .underline--bar {
+    color: #e94560;
+}
+
+/* Scrollable containers */
+VerticalScroll {
+    background: #1a1a2e;
+}
+
+/* Footer */
+Footer {
+    background: #0f3460;
+}
+
+FooterKey {
+    background: #0f3460;
+    color: #a0a0c0;
+}
+
+FooterKey .footer-key--key {
+    background: #16213e;
+    color: #e94560;
+}
+
+/* VolumeSlider styling */
+VolumeSlider {
+    background: #1a1a2e;
+}
+
+VolumeSlider:focus {
+    background: #16213e;
+}
+
+/* Select styling */
+Select {
+    background: #16213e;
+    border: tall #0f3460;
+}
+
+/* Button styling */
+Button {
+    background: #16213e;
+    color: #e0e0ff;
+    border: none;
+}
+
+Button:hover {
+    background: #0f3460;
+}
+
+Button:focus {
+    background: #0f3460;
+    text-style: bold;
+}
