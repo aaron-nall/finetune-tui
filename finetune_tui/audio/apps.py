@@ -212,3 +212,16 @@ def restore_app_state(pid: int, volume: float, muted: bool,
     # Device UID -> ID resolution would happen here
     logger.debug("Restored state for %s (pid=%d): vol=%.2f muted=%s",
                  bundle_id, pid, volume, muted)
+
+
+def get_app_pids_by_bundle(bundle_id: str) -> list[int]:
+    """Get PIDs of running apps matching the given bundle ID.
+
+    Args:
+        bundle_id: macOS app bundle ID (e.g., 'com.apple.Music')
+
+    Returns:
+        List of PIDs, or empty list if no matching app found.
+    """
+    apps = list_audio_apps()
+    return [app.pid for app in apps if app.bundle_id == bundle_id]

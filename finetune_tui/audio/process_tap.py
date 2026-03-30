@@ -571,7 +571,7 @@ def _create_aggregate_device(tap_id: int, output_uid: str, pid: int) -> int:
         desc = NSMutableDictionary.dictionary()
         desc["uid"] = f"com.finetune.tap.{pid}"
         desc["name"] = f"FineTune Tap {pid}"
-        desc["private"] = NSNumber.numberWithBool_(True)
+        # NOTE: Removed "private" flag - trying to fix aggregate device creation failure
 
         sub_devices = NSMutableArray.array()
         sub_dev = NSMutableDictionary.dictionary()
@@ -589,12 +589,12 @@ def _create_aggregate_device(tap_id: int, output_uid: str, pid: int) -> int:
 
         err, agg_id = AudioHardwareCreateAggregateDevice(desc, None)
         if err != 0:
-            logger.debug("AudioHardwareCreateAggregateDevice failed: %d", err)
+            logger.debug("AudioHardwareCreateAggregateDevice failed: %d (0x%08x)", err, err & 0xffffffff)
             return 0
         logger.info("Created aggregate device %d for PID %d", agg_id, pid)
         return agg_id
-    except Exception:
-        logger.debug("Failed to create aggregate device", exc_info=True)
+    except Exception as e:
+        logger.debug(f"Failed to create aggregate device: {e}", exc_info=True)
         return 0
 
 
