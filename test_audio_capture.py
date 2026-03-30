@@ -28,6 +28,7 @@ from finetune_tui.audio.process_tap import (
     ensure_tap,
     get_tap_levels,
     remove_tap,
+    cleanup_all_taps,
 )
 from finetune_tui.audio.apps import get_app_pids_by_bundle
 
@@ -212,6 +213,9 @@ def main():
 
     if args.repeat > 1:
         print(f"\n=== Summary: {passed_count} passed, {failed_count} failed ===")
+
+    # Stop the global output AU to prevent SIGTRAP on exit
+    cleanup_all_taps()
 
     return 0 if failed_count == 0 else 1
 
